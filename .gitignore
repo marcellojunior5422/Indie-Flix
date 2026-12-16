@@ -5,6 +5,7 @@
 /videos
 /.pnp
 .pnp.*
+.specs
 *.zip
 .yarn/*
 !.yarn/patches

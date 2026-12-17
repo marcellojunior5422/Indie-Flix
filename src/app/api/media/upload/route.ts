@@ -1,7 +1,5 @@
-import { headers } from "next/headers";
 import { NextResponse } from "next/server";
-import { auth } from "@/lib/auth";
-import { ROLES } from "@/lib/roles";
+import { authorizeUpload } from "@/lib/media/authorize-upload";
 import { presignPut } from "@/lib/storage/s3";
 import { buildKey, validateUpload } from "@/lib/storage/storage";
 
@@ -9,25 +7,10 @@ import { buildKey, validateUpload } from "@/lib/storage/storage";
 // Vídeos usam /api/media/multipart.
 export async function POST(request: Request) {
   try {
-    const session = await auth.api.getSession({
-      headers: await headers(),
-    });
+    const denied = await authorizeUpload();
 
-    if (!session) {
-      return NextResponse.json(
-        { error: "Você precisa estar autenticado para enviar arquivos." },
-        { status: 401 },
-      );
-    }
-
-    if (
-      session.user.role !== ROLES.FILMMAKER &&
-      session.user.role !== ROLES.ADMIN
-    ) {
-      return NextResponse.json(
-        { error: "Você não tem permissão para enviar arquivos." },
-        { status: 403 },
-      );
+    if (denied) {
+      return denied;
     }
 
     const body: unknown = await request.json().catch(() => null);

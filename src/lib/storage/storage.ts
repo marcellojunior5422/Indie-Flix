@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { Readable } from "node:stream";
 
 export type MediaType = "videos" | "thumbnails";
 
@@ -86,17 +85,4 @@ export function validateUpload(input: {
   }
 
   return { ok: true, type, contentType, size };
-}
-
-// shortcut: interface do armazenamento local, mantida só até a T7 remover local-storage.ts.
-export interface StorageService {
-  save(file: File, type: MediaType): Promise<string>;
-  saveStream(
-    source: Readable,
-    type: MediaType,
-    mimeType: string,
-    maxBytes: number,
-  ): Promise<string>;
-  getAbsolutePath(key: string): string;
-  delete(key: string): Promise<void>;
 }

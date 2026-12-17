@@ -1,137 +1,12 @@
-import { Readable } from "node:stream";
-import Busboy from "busboy";
 import { headers } from "next/headers";
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
-import { ROLES } from "@/lib/permissions";
-import {
-  EmptyMediaError,
-  localStorage,
-  MediaTooLargeError,
-} from "@/lib/storage/local-storage";
-import type { MediaType } from "@/lib/storage/storage";
+import { ROLES } from "@/lib/roles";
+import { presignPut } from "@/lib/storage/s3";
+import { buildKey, validateUpload } from "@/lib/storage/storage";
 
-const MAX_VIDEO_SIZE = 10 * 1024 * 1024 * 1024; // 10 GB
-const MAX_THUMBNAIL_SIZE = 5 * 1024 * 1024; // 5 MB
-
-const ALLOWED_TYPES: Record<MediaType, string[]> = {
-  videos: ["video/mp4"],
-  thumbnails: ["image/jpeg", "image/png", "image/webp"],
-};
-
-const MAX_SIZES: Record<MediaType, number> = {
-  videos: MAX_VIDEO_SIZE,
-  thumbnails: MAX_THUMBNAIL_SIZE,
-};
-
-class UploadError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-  ) {
-    super(message);
-    this.name = "UploadError";
-  }
-}
-
-function isMediaType(value: string): value is MediaType {
-  return value === "videos" || value === "thumbnails";
-}
-
-function readUpload(
-  request: Request,
-): Promise<{ key: string; type: MediaType }> {
-  const contentType = request.headers.get("content-type");
-  const body = request.body;
-
-  if (!contentType || !body) {
-    return Promise.reject(
-      new UploadError("Nenhum arquivo válido foi enviado.", 400),
-    );
-  }
-
-  return new Promise((resolve, reject) => {
-    const busboy = Busboy({
-      headers: { "content-type": contentType },
-      // O busboy marca o arquivo como cortado ao atingir o limite, inclusive
-      // quando o tamanho é exatamente esse valor. +1 deixa o teto real no Transform.
-      limits: { files: 1, fields: 1, fileSize: MAX_VIDEO_SIZE + 1 },
-    });
-
-    let mediaType: MediaType | null = null;
-    let pending: Promise<string> | null = null;
-    let failed = false;
-
-    const fail = (error: unknown) => {
-      if (failed) return;
-      failed = true;
-      reject(error);
-    };
-
-    busboy.on("field", (name, value) => {
-      if (name === "type" && isMediaType(value)) {
-        mediaType = value;
-      }
-    });
-
-    busboy.on("file", (name, file, info) => {
-      if (name !== "file") {
-        file.resume();
-        return;
-      }
-
-      if (!mediaType) {
-        file.resume();
-        fail(new UploadError("Tipo de arquivo inválido.", 400));
-        return;
-      }
-
-      if (!ALLOWED_TYPES[mediaType].includes(info.mimeType)) {
-        file.resume();
-        fail(new UploadError("Formato de arquivo não permitido.", 415));
-        return;
-      }
-
-      const type = mediaType;
-
-      pending = localStorage
-        .saveStream(file, type, info.mimeType, MAX_SIZES[type])
-        .then(async (key) => {
-          if (file.truncated) {
-            await localStorage.delete(key);
-            throw new MediaTooLargeError();
-          }
-
-          return key;
-        });
-
-      pending.catch((error: unknown) => {
-        fail(error);
-      });
-    });
-
-    busboy.on("close", () => {
-      if (failed) return;
-
-      if (!pending || !mediaType) {
-        fail(new UploadError("Nenhum arquivo válido foi enviado.", 400));
-        return;
-      }
-
-      pending.then(
-        (key) => resolve({ key, type: mediaType as MediaType }),
-        fail,
-      );
-    });
-
-    busboy.on("error", fail);
-
-    Readable.fromWeb(
-      body as import("node:stream/web").ReadableStream<Uint8Array>,
-    ).pipe(busboy);
-  });
-}
-
+// Só capas: o arquivo vai do navegador direto ao S3; aqui só se valida e assina.
+// Vídeos usam /api/media/multipart.
 export async function POST(request: Request) {
   try {
     const session = await auth.api.getSession({
@@ -155,36 +30,38 @@ export async function POST(request: Request) {
       );
     }
 
-    const uploaded = await readUpload(request);
+    const body: unknown = await request.json().catch(() => null);
+    const input = (body ?? {}) as Record<string, unknown>;
+
+    if (input.type !== "thumbnails") {
+      return NextResponse.json(
+        { error: "Tipo de arquivo inválido." },
+        { status: 400 },
+      );
+    }
+
+    const upload = validateUpload({
+      type: input.type,
+      contentType: input.contentType,
+      size: input.size,
+    });
+
+    if (!upload.ok) {
+      return NextResponse.json(
+        { error: upload.error },
+        { status: upload.status },
+      );
+    }
+
+    const key = buildKey(upload.type, upload.contentType);
+    const uploadUrl = await presignPut(key, upload.contentType);
 
     return NextResponse.json(
-      {
-        message: "Arquivo enviado com sucesso.",
-        key: uploaded.key,
-        type: uploaded.type,
-      },
+      { key, type: upload.type, uploadUrl },
       { status: 201 },
     );
   } catch (error) {
-    if (error instanceof EmptyMediaError) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
-    }
-
-    if (error instanceof MediaTooLargeError) {
-      return NextResponse.json(
-        { error: "O arquivo ultrapassa o limite permitido." },
-        { status: 413 },
-      );
-    }
-
-    if (error instanceof UploadError) {
-      return NextResponse.json(
-        { error: error.message },
-        { status: error.status },
-      );
-    }
-
-    console.error("Erro ao realizar upload:", error);
+    console.error("Erro ao preparar upload da capa:", error);
 
     return NextResponse.json(
       { error: "Não foi possível realizar o upload do arquivo." },
